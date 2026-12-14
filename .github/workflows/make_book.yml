@@ -1,0 +1,127 @@
+name: Build Audio EPUB in Background
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download Book Text and Images
+        env:
+          DRIVE_LINK: "https://docs.google.com/document/d/1JgvumV7HzIzuWvBOG_8VWjB3Jpw490hf/edit?usp=drivesdk&ouid=106599979830692695261&rtpof=true&sd=true"
+        run: |
+          pip install -q gdown edge-tts mutagen markdown beautifulsoup4
+          mkdir -p book_data
+          gdown --folder "$DRIVE_LINK" -O book_data --remaining-ok || gdown --fuzzy "$DRIVE_LINK" -O book_data/fatman.md
+
+      - name: Generate Hindi Audio & Pack EPUB 3
+        run: |
+          cat << 'EOF' > build.py
+          import os, re, glob, asyncio, zipfile, shutil
+          import markdown
+          from bs4 import BeautifulSoup
+          from mutagen.mp3 import MP3
+          import edge_tts
+
+          VOICE = "hi-IN-MadhurNeural" # महिला आवाज़ के लिए "hi-IN-SwaraNeural" लिखें
+          md_files = glob.glob("book_data/**/*.md", recursive=True)
+          if not md_files:
+              raise FileNotFoundError("fatman.md nahi mili! Kripya Drive link check karein.")
+
+          md_path = md_files[0]
+          book_folder = os.path.dirname(md_path)
+
+          with open(md_path, "r", encoding="utf-8") as f:
+              md_text = f.read()
+
+          html_body = markdown.markdown(md_text, extensions=['tables'])
+          soup = BeautifulSoup(html_body, "html.parser")
+
+          build_dir = "epub_build"
+          os.makedirs(f"{build_dir}/META-INF", exist_ok=True)
+          os.makedirs(f"{build_dir}/OEBPS/audio", exist_ok=True)
+          os.makedirs(f"{build_dir}/OEBPS/images", exist_ok=True)
+
+          for img_file in glob.glob(f"{book_folder}/*"):
+              if img_file.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                  shutil.copy(img_file, f"{build_dir}/OEBPS/images/{os.path.basename(img_file)}")
+
+          for img_tag in soup.find_all("img"):
+              img_tag["src"] = f"images/{os.path.basename(img_tag.get('src', ''))}"
+
+          blocks = soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'li'])
+          tasks_data = []
+          idx = 1
+          for tag in blocks:
+              clean_text = re.sub(r'\s+', ' ', tag.get_text()).strip()
+              if len(clean_text) > 1:
+                  pid = f"p{idx}"
+                  tag["id"] = pid
+                  tasks_data.append((pid, clean_text))
+                  idx += 1
+
+          print(f"Total {len(tasks_data)} paragraphs ki Hindi audio ban rahi hai...")
+          sem = asyncio.Semaphore(15)
+          async def generate_clip(pid, text):
+              mp3_file = f"{build_dir}/OEBPS/audio/{pid}.mp3"
+              async with sem:
+                  for _ in range(3):
+                      try:
+                          await edge_tts.Communicate(text, VOICE).save(mp3_file)
+                          if os.path.exists(mp3_file) and os.path.getsize(mp3_file) > 0: return
+                      except Exception:
+                          await asyncio.sleep(1.5)
+
+          asyncio.run(asyncio.gather(*(generate_clip(pid, txt) for pid, txt in tasks_data)))
+
+          smil_pars, audio_manifest, img_manifest = [], [], []
+          total_sec = 0.0
+          for pid, _ in tasks_data:
+              mp3_path = f"{build_dir}/OEBPS/audio/{pid}.mp3"
+              if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 0:
+                  dur = MP3(mp3_path).info.length
+                  total_sec += dur
+                  smil_pars.append(f'<par id="par_{pid}"><text src="chapter.xhtml#{pid}"/><audio src="audio/{pid}.mp3" clipBegin="0s" clipEnd="{dur:.2f}s"/></par>')
+                  audio_manifest.append(f'<item id="aud_{pid}" href="audio/{pid}.mp3" media-type="audio/mpeg"/>')
+
+          for i, img_name in enumerate(os.listdir(f"{build_dir}/OEBPS/images")):
+              ext = img_name.split('.')[-1].lower()
+              mtype = "image/jpeg" if ext in ["jpg", "jpeg"] else f"image/{ext}"
+              img_manifest.append(f'<item id="img_{i}" href="images/{img_name}" media-type="{mtype}"/>')
+
+          with open(f"{build_dir}/mimetype", "w", encoding="utf-8") as f: f.write("application/epub+zip")
+          with open(f"{build_dir}/META-INF/container.xml", "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+          with open(f"{build_dir}/OEBPS/chapter.xhtml", "w", encoding="utf-8") as f:
+              f.write(f'<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://w3.org"><head><title>Parmar Sir Fatman 2.0</title><style>body{{font-family:sans-serif;line-height:1.7;padding:15px;}} img{{max-width:100%;height:auto;}} table{{border-collapse:collapse;width:100%;}} td,th{{border:1px solid #999;padding:6px;}} .-epub-media-overlay-active{{background-color:#fff3a8;}}</style></head><body>{str(soup)}</body></html>')
+          with open(f"{build_dir}/OEBPS/chapter.smil", "w", encoding="utf-8") as f:
+              f.write(f'<?xml version="1.0" encoding="UTF-8"?><smil xmlns="http://w3.org" xmlns:epub="http://idpf.org" version="3.0"><body><seq id="seq1" epub:textref="chapter.xhtml">{"".join(smil_pars)}</seq></body></smil>')
+          with open(f"{build_dir}/OEBPS/nav.xhtml", "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://w3.org" xmlns:epub="http://idpf.org"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="chapter.xhtml">Complete Book</a></li></ol></nav></body></html>')
+
+          hrs, rem = divmod(int(total_sec), 3600)
+          mins, secs = divmod(rem, 60)
+          with open(f"{build_dir}/OEBPS/content.opf", "w", encoding="utf-8") as f:
+              f.write(f'<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://idpf.org" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org"><dc:identifier id="uid">fatman-2-hindi-audio</dc:identifier><dc:title>Parmar Sir Fatman 2.0 (Audio + Digital)</dc:title><dc:language>hi</dc:language><meta property="dcterms:modified">2026-12-14T12:00:00Z</meta><meta property="media:duration">{hrs:02d}:{mins:02d}:{secs:02d}</meta><meta property="media:duration" refines="#smil1">{hrs:02d}:{mins:02d}:{secs:02d}</meta><meta property="media:active-class">-epub-media-overlay-active</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="chap1" href="chapter.xhtml" media-type="application/xhtml+xml" media-overlay="smil1"/><item id="smil1" href="chapter.smil" media-type="application/smil+xml"/>{"".join(img_manifest)}{"".join(audio_manifest)}</manifest><spine><itemref idref="chap1"/></spine></package>')
+
+          with zipfile.ZipFile("Fatman_Final_AudioBook.epub", "w") as zf:
+              zf.write(f"{build_dir}/mimetype", "mimetype", compress_type=zipfile.ZIP_STORED)
+              for foldername, _, filenames in os.walk(build_dir):
+                  for filename in filenames:
+                      if filename == "mimetype": continue
+                      filepath = os.path.join(foldername, filename)
+                      zf.write(filepath, os.path.relpath(filepath, build_dir), compress_type=zipfile.ZIP_DEFLATED)
+          print("FINAL EPUB TAIYAR HAI!")
+          EOF
+          python build.py
+
+      - name: Save Final EPUB Book
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fatman_Final_AudioBook
+          path: Fatman_Final_AudioBook.epub
